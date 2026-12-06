@@ -39,6 +39,8 @@ merged into the winget-pkgs repository yet, so the command works once it is.
 - pick the download folder when you add a torrent, with the last five folders at
   hand; the folder is checked for write access before the download starts
 - choose which files inside a torrent to download
+- a finished download is not locked: open, extract or delete it while the client
+  keeps seeding
 - upload/download limits
 - shut down, sleep or hibernate when all downloads finish — with a countdown you
   can cancel

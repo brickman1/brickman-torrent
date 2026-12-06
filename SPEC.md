@@ -9,8 +9,17 @@ repository; the sections below say what is done and what remains.
   (metadata is fetched and validated before the torrent starts).
 - **Peers**: DHT, HTTP and UDP trackers, PEX, local service discovery (LSD),
   incoming TCP connections.
-- **Resume**: fastresume — the engine's persisted session plus on-disk
+- **Resume**: fastresume - the engine's persisted session plus on-disk
   bitfields, so progress and file layout survive restarts.
+- **File storage**: a storage backend over librqbit's `TorrentStorage` opens
+  files on demand in a bounded LRU (32 per torrent), reads through read-only
+  handles and releases write handles when a torrent finishes, so a completed
+  file can be opened by 7-Zip or Explorer while the client keeps seeding.
+  Paused and queued torrents release every handle. The engine's own storage
+  keeps one read+write handle per file for the whole session, which on Windows
+  makes those programs report "the file is in use". The output folder for a
+  storage is resolved by info-hash from the engine's session database, with a
+  fallback to the engine's filesystem storage when it is unknown.
 - **Limits**: global download/upload rate limits in bytes per second
   (`0` = unlimited), applied to the running engine and persisted.
 - **File selection**: per-file inclusion (`only_files` via

@@ -22,6 +22,7 @@ mod model;
 mod paths;
 mod scheduler;
 mod state;
+mod storage;
 
 pub use downloader::{
     AddOptions, ConnectionChange, ConnectionOptions, DEFAULT_METADATA_TIMEOUT, DEFAULT_PEER_LIMIT,

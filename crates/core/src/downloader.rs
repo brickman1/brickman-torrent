@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::limits::LimitsConfig;
+use librqbit::storage::StorageFactoryExt;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
     ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
@@ -24,6 +25,7 @@ use crate::model::{
 use crate::paths;
 use crate::scheduler::{self, QueueItem};
 use crate::state::State;
+use crate::storage::{BrickmanStorageFactory, StorageRegistry};
 
 /// How long to wait for magnet metadata by default.
 pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(60);
@@ -194,6 +196,9 @@ pub struct Downloader {
     /// their snapshots (the UI sends several commands at once).
     save_lock: Mutex<()>,
     download_dir: PathBuf,
+    /// Opens torrent files on demand and closes them when the engine no longer
+    /// needs them (see [`crate::storage`]).
+    storage: Arc<StorageRegistry>,
     /// Network options: the listener is fixed, the rest is live.
     connections: Mutex<AppliedConnections>,
     closed: AtomicBool,
@@ -234,6 +239,14 @@ impl Downloader {
         };
         let trackers = parse_trackers(&connections.extra_trackers);
 
+        // The engine restores torrents from `<data-dir>/session/session.json`
+        // before anything else can register them, and a storage backend does
+        // not see the torrent's output folder. The registry reads the folders
+        // from that same file and is filled for every new add below.
+        let storage = Arc::new(StorageRegistry::from_session_file(
+            &data_dir.join("session").join("session.json"),
+        ));
+
         let session_options = SessionOptions {
             dht: options.networking.then(DhtSessionConfig::default),
             listen: options.networking.then_some(listener),
@@ -251,6 +264,9 @@ impl Downloader {
                 "brickman-torrent/{}",
                 env!("CARGO_PKG_VERSION")
             )),
+            default_storage_factory: Some(
+                BrickmanStorageFactory::new(Arc::clone(&storage)).boxed(),
+            ),
             ..Default::default()
         };
 
@@ -263,6 +279,7 @@ impl Downloader {
             state: Mutex::new(state),
             save_lock: Mutex::new(()),
             download_dir,
+            storage,
             connections: Mutex::new(AppliedConnections {
                 listener: listener_state,
                 options: connections,
@@ -351,6 +368,11 @@ impl Downloader {
             Some(name) if create_subfolder => output_root.join(name),
             _ => output_root,
         };
+
+        // The storage backend resolves the folder by info-hash: the engine
+        // creates the storage before the add returns an id.
+        self.storage
+            .set_folder(metadata.info_hash, output_folder.clone());
 
         let connections = self.connection_options();
         let trackers = parse_trackers(&connections.extra_trackers);
@@ -612,10 +634,12 @@ impl Downloader {
     /// Removes a torrent, optionally deleting its files.
     pub fn remove(&self, id: TorrentId, delete_files: bool) -> Result<(), Error> {
         self.ensure_exists(id)?;
+        let hash = self.handle(id)?.info_hash().0;
         self.rt.block_on(
             self.session
                 .delete(TorrentIdOrHash::Id(id.as_usize()), delete_files),
         )?;
+        self.storage.forget(hash);
         self.with_state(|s| {
             s.remove_torrent(id.0);
         });
@@ -647,6 +671,7 @@ impl Downloader {
                 "stop the torrent before changing its download folder".to_string(),
             ));
         }
+        let info_hash = handle.info_hash().0;
         // `Session::delete` reads the metadata unconditionally; a torrent whose
         // magnet is still resolving must not be removed here.
         let Some(metadata) = handle.metadata.load_full() else {
@@ -698,6 +723,9 @@ impl Downloader {
         let (moved_files, failed_moves) = relocate_files(&old_dir, new_dir, &relative);
 
         // 3. Add the same torrent back at the new place, reusing the id.
+        // The storage backend needs the new folder before the engine builds it.
+        self.storage
+            .set_folder(info_hash, new_dir.to_path_buf());
         let connections = self.connection_options();
         let trackers = parse_trackers(&connections.extra_trackers);
         let add_options = AddTorrentOptions {
@@ -971,6 +999,11 @@ impl Downloader {
             self.wait_for_initial_check(settle);
             pause_now();
         }
+        // Pausing must also close the files: otherwise a paused torrent keeps
+        // its write handles and the downloaded file stays locked.
+        for (_, handle) in self.handles() {
+            self.storage.release_all(handle.info_hash().0);
+        }
     }
 
     fn fetch_metadata(
@@ -1029,6 +1062,7 @@ impl Downloader {
                     bytes: response.torrent_bytes,
                     name,
                     files,
+                    info_hash: response.info_hash.0,
                 })
             }
             AddTorrentResponse::AlreadyManaged(id, _) => Err(Error::InvalidArgument(format!(
@@ -1165,6 +1199,21 @@ impl Downloader {
             }
         });
 
+        // A torrent that waits in the queue or is paused must not keep its
+        // files open: on Windows a live write handle makes 7-Zip and Explorer's
+        // zip viewer fail with "the file is in use". A finished torrent only
+        // reads while seeding, so it drops the writer and keeps serving.
+        for id in plan.queued.iter().chain(plan.paused.iter()) {
+            if let Some(handle) = handles.get(&id.0) {
+                self.storage.release_all(handle.info_hash().0);
+            }
+        }
+        for id in plan.seeding.iter() {
+            if let Some(handle) = handles.get(&id.0) {
+                self.storage.release_writers(handle.info_hash().0);
+            }
+        }
+
         if errors.is_empty() {
             Ok(pending)
         } else {
@@ -1219,6 +1268,9 @@ struct Metadata {
     bytes: Bytes,
     name: Option<String>,
     files: Vec<Vec<String>>,
+    /// Raw info-hash; used to register the storage folder before the engine
+    /// creates the torrent.
+    info_hash: [u8; 20],
 }
 
 /// Result of [`Downloader::set_output_dir`].
